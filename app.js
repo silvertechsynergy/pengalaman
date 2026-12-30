@@ -37,8 +37,6 @@ const els = {
   search: $("searchInput"),
   clearBtn: $("clearBtn"),
   filterTags: $("filterTags"),
-  yearFilter: $("yearFilter"),
-  ownerFilter: $("ownerFilter"),
   activeFilter: $("activeFilter"),
   activeFilterText: $("activeFilterText"),
   totalCount: $("totalCount"),
@@ -300,7 +298,8 @@ async function fetchProjects() {
 
     state.records = parsed.data
       .filter((row) => clean(row[COL.title]))
-      .map((row) => ({
+      .map((row, rowIndex) => ({
+        _rowIndex: rowIndex, // position in the sheet; higher = added later
         id: clean(row[COL.id]),
         agency: clean(row[COL.agency]),
         title: clean(row[COL.title]),
@@ -316,7 +315,9 @@ async function fetchProjects() {
         company: clean(row[COL.company]),
         equipment: splitList(row[COL.equipment]),
         link: clean(row[COL.link]),
-      }));
+      }))
+      // Newest projects first: bottom-most rows in the Google Sheet on top.
+      .sort((a, b) => b._rowIndex - a._rowIndex);
 
     // Precompute the lowercase search haystack per record once —
     // avoids rebuilding it for every record on every keystroke.
@@ -451,34 +452,212 @@ function renderFilterTags() {
   els.filterTags.innerHTML = html;
 }
 
+/* Custom listbox dropdown (ARIA listbox pattern, keyboard + type-ahead support) */
+const openDropdowns = new Set();
+
+function closeAllDropdowns(except) {
+  openDropdowns.forEach((d) => {
+    if (d !== except) d.close(false);
+  });
+}
+
+function createFilterDropdown({ rootId, defaultLabel, onSelect }) {
+  const root = $(rootId);
+  const btn = root.querySelector(".dd-trigger");
+  const valueEl = btn.querySelector(".dd-value");
+  const clearBtn = btn.querySelector(".dd-clear");
+  const menu = root.querySelector(".dd-menu");
+
+  let items = [];
+  let activeValue = "";
+  let isOpen = false;
+  let focusedIndex = -1;
+  let typeBuffer = "";
+  let typeTimer = null;
+
+  const optionEls = () => Array.from(menu.querySelectorAll('[role="option"]'));
+
+  function focusOption(i) {
+    const opts = optionEls();
+    if (!opts.length) { focusedIndex = -1; return; }
+    focusedIndex = (i + opts.length) % opts.length;
+    opts.forEach((el, idx) => {
+      el.classList.toggle("focused", idx === focusedIndex);
+    });
+    opts[focusedIndex].focus({ preventScroll: true });
+    opts[focusedIndex].scrollIntoView({ block: "nearest" });
+  }
+
+  function renderMenu() {
+    menu.innerHTML = items.map((it, i) => {
+      const selected = it.value === activeValue;
+      return `<div class="dd-option" role="option" aria-selected="${selected}" data-idx="${i}" tabindex="-1">
+        <span class="dd-check">${icon("check", "w-3.5 h-3.5")}</span>
+        <span class="dd-label">${escapeHtml(it.label)}</span>
+        ${it.count != null ? `<span class="dd-count">${it.count}</span>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  function syncTrigger() {
+    const current = items.find((it) => it.value === activeValue);
+    valueEl.textContent = activeValue && current ? current.label : defaultLabel;
+    btn.classList.toggle("has-value", !!activeValue);
+    clearBtn.classList.toggle("hidden", !activeValue);
+  }
+
+  function update(nextItems, nextActive) {
+    items = nextItems;
+    activeValue = nextActive || "";
+    renderMenu();
+    syncTrigger();
+    if (isOpen) {
+      focusOption(Math.max(0, items.findIndex((it) => it.value === activeValue)));
+    }
+  }
+
+  function open(target) {
+    if (isOpen) return;
+    closeAllDropdowns(api);
+    isOpen = true;
+    openDropdowns.add(api);
+    menu.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+    const selIdx = items.findIndex((it) => it.value === activeValue);
+    const idx = target === "last" ? items.length - 1 : selIdx >= 0 ? selIdx : 0;
+    focusOption(idx);
+  }
+
+  function close(returnFocus) {
+    if (!isOpen) return;
+    isOpen = false;
+    openDropdowns.delete(api);
+    menu.classList.remove("open");
+    btn.setAttribute("aria-expanded", "false");
+    focusedIndex = -1;
+    typeBuffer = "";
+    if (returnFocus) btn.focus({ preventScroll: true });
+  }
+
+  function choose(value) {
+    close(true);
+    onSelect(value || null);
+  }
+
+  btn.addEventListener("click", () => {
+    if (isOpen) close(false);
+    else open();
+  });
+
+  clearBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onSelect(null);
+  });
+
+  menu.addEventListener("mousedown", (e) => e.preventDefault());
+  menu.addEventListener("click", (e) => {
+    const opt = e.target.closest(".dd-option");
+    if (opt) choose(items[Number(opt.dataset.idx)].value);
+  });
+
+  root.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+      }
+      return;
+    }
+    if (e.key === "Tab") {
+      // Return focus to the trigger so Tab continues to the next control outside.
+      if (isOpen) { close(false); btn.focus({ preventScroll: true }); }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (!isOpen) open();
+      else focusOption(focusedIndex + 1);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!isOpen) open("last");
+      else focusOption(focusedIndex - 1);
+      return;
+    }
+    if (isOpen && (e.key === "Home" || e.key === "End")) {
+      e.preventDefault();
+      focusOption(e.key === "Home" ? 0 : items.length - 1);
+      return;
+    }
+    if (isOpen && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      if (focusedIndex >= 0) choose(items[focusedIndex].value);
+      return;
+    }
+    // Type-ahead: jump to first option matching typed prefix
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (!isOpen) open();
+      clearTimeout(typeTimer);
+      typeBuffer += e.key.toLowerCase();
+      typeTimer = setTimeout(() => { typeBuffer = ""; }, 600);
+      const match = items.findIndex((it) =>
+        it.label.toLowerCase().startsWith(typeBuffer)
+      );
+      if (match !== -1) focusOption(match);
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (isOpen && !root.contains(e.target)) close(false);
+  });
+
+  const api = { update, close, isOpen: () => isOpen };
+  return api;
+}
+
+const yearDropdown = createFilterDropdown({
+  rootId: "yearDropdown",
+  defaultLabel: "All Years",
+  onSelect: (val) => {
+    state.activeYear = val;
+    renderAll();
+  },
+});
+
+const ownerDropdown = createFilterDropdown({
+  rootId: "ownerDropdown",
+  defaultLabel: "All Owners",
+  onSelect: (val) => {
+    state.activeOwner = val;
+    renderAll();
+  },
+});
+
 function renderYearFilter() {
-  const current = els.yearFilter.value;
-  els.yearFilter.innerHTML =
-    '<option value="">All Years</option>' +
-    state.years
-      .map((y) => {
-        const count = state.records.filter((r) => r.tahun === y).length;
-        return `<option value="${escapeHtml(y)}">${escapeHtml(y)} (${count})</option>`;
-      })
-      .join("");
-  els.yearFilter.value = state.activeYear || current || "";
+  const items = [{ value: "", label: "All Years", count: state.records.length }];
+  state.years.forEach((y) => {
+    const count = state.records.filter((r) => r.tahun === y).length;
+    items.push({ value: y, label: String(y), count });
+  });
+  yearDropdown.update(items, state.activeYear || "");
 }
 
 function renderOwnerFilter() {
-  const current = els.ownerFilter.value;
-  const total = state.records.length;
-  let html = `<option value="">All Owners (${total})</option>`;
+  const items = [{ value: "", label: "All Owners", count: state.records.length }];
   state.owners.forEach((o) => {
     const count = o.isBlank
       ? o.count
       : state.records.filter((r) => r.company === o.name).length;
-    const value = o.isBlank ? UNASSIGNED : o.name;
-    const label = o.isBlank ? "Unassigned" : o.name;
-    html += `<option value="${escapeHtml(value)}">${escapeHtml(label)} (${count})</option>`;
+    items.push({
+      value: o.isBlank ? UNASSIGNED : o.name,
+      label: o.isBlank ? "Unassigned" : o.name,
+      count,
+    });
   });
-  els.ownerFilter.innerHTML = html;
-  // keep selection stable across re-renders (incl. the Unassigned sentinel)
-  els.ownerFilter.value = state.activeOwner || "";
+  ownerDropdown.update(items, state.activeOwner || "");
 }
 
 function companyBadge(company) {
@@ -1024,6 +1203,7 @@ function showPage(page) {
 
   // Export/refresh buttons only make sense on the Pengalaman page
   els.exportBtn.classList.toggle("hidden", isPartner);
+  closeAllDropdowns();
 
   // Replay the entrance animation on each visit (mirrors the Partner page).
   if (!isPartner && hasAnimatedOnce) {
@@ -1214,8 +1394,6 @@ function clearSearchAndFilters() {
   state.activeYear = null;
   state.activeOwner = null;
   els.search.value = "";
-  els.yearFilter.value = "";
-  els.ownerFilter.value = "";
   els.clearBtn.classList.add("hidden");
   renderAll();
 }
@@ -1235,15 +1413,6 @@ els.clearAllBtn.addEventListener("click", clearSearchAndFilters);
 els.retryBtn.addEventListener("click", fetchProjects);
 els.refreshBtn.addEventListener("click", fetchProjects);
 els.exportBtn.addEventListener("click", exportFiltered);
-els.yearFilter.addEventListener("change", (e) => {
-  state.activeYear = e.target.value || null;
-  renderAll();
-});
-els.ownerFilter.addEventListener("change", (e) => {
-  state.activeOwner = e.target.value || null;
-  renderAll();
-});
-
 // Tag clicks (card tags + filter bar) via delegation
 document.addEventListener("click", (e) => {
   const cardTag = e.target.closest("[data-tag]");
@@ -1277,9 +1446,14 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "/" && document.activeElement !== els.search) {
     e.preventDefault();
+    closeAllDropdowns();
     els.search.focus();
   }
   if (e.key === "Escape") {
+    if (openDropdowns.size > 0) {
+      closeAllDropdowns();
+      return;
+    }
     clearSearchAndFilters();
     els.search.blur();
   }

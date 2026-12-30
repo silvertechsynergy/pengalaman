@@ -18,8 +18,9 @@ A lightweight static website that turns published Google Sheets into a live, sea
   - Exact phrase: `"supply and install"`
   - `/` keyboard shortcut to focus search, `Esc` to clear everything
 - **Tag filtering** — multi-select: click tags (on cards or in the filter bar) to combine them with AND logic; a checkmark marks selected tags; "All" clears the selection
-- **Year filter** — dropdown to narrow results to a specific project year (`Tahun` column), with per-year counts
-- **Owner filter** — dropdown for the `SYARIKAT` column (e.g. STS, SGS) with live counts; blank rows appear as **Unassigned** so unassigned projects can be isolated during data entry
+- **Newest first** — projects are shown in reverse sheet order (last row in the Google Sheet on top), including filtered and exported results
+- **Year filter** — custom theme-aware dropdown to narrow results to a specific project year (`Tahun` column), with per-year count badges and full keyboard support
+- **Owner filter** — custom theme-aware dropdown for the `SYARIKAT` column (e.g. STS, SGS) with live count badges; blank rows appear as **Unassigned** so unassigned projects can be isolated during data entry
 - **Export to Excel** — downloads the *currently filtered* results as `.xlsx` (falls back to `.csv` if the SheetJS CDN is unreachable); filename reflects active filters, e.g. `experience_export_STS_2023_cctv_2026-08-18.xlsx`
 - **Auto-formatting** — currency normalized to `RM`, dates normalized to `DD/Mon/YY` regardless of how they were entered in the sheet
 - **Equipment & Link columns** — equipment shown as chips; links shown as download buttons that open in a new tab (rendered only when populated)
