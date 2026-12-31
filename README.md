@@ -5,7 +5,7 @@ A lightweight static website that turns published Google Sheets into a live, sea
 ## Features
 
 ### Both pages
-- **Live Google Sheets sync** — data is pulled from the published CSVs every time the page loads (with a cache-buster so updates appear on refresh)
+- **Live Google Sheets sync** — data is pulled from the published CSVs every time the page loads (with a cache-buster so updates appear on refresh); clicking the header **refresh button** reloads only the dataset for the page you're currently on (Partner still loads lazily on first visit)
 - **Dark / light mode** — smooth fade toggle, remembers your preference, defaults to OS preference
 - **Responsive** — works on mobile and desktop
 - **Crawler-blocking** — `robots.txt` + `noindex, nofollow` meta tag keep search engines away
@@ -31,6 +31,7 @@ A lightweight static website that turns published Google Sheets into a live, sea
 - **Search & tag filtering** — same interaction model as the Pengalaman page; loads lazily on first visit and is cached for the session
 
 ### Performance
+- **Progressive project loading (infinite scroll)** — Pengalaman renders 30 cards initially and appends more in batches of 30 as you scroll (pre-loaded ~800px before reaching the bottom, with a manual "Load more projects" fallback). Search, filters, stats, and Excel export still run over all matching projects. Cuts initial card DOM from ~16k elements to ~1.5k and reduces per-render layout time by ~9×
 - **Lightweight** — all icons are inline SVG, the Excel library loads only after the page is idle, Tailwind ships as a small precompiled CSS file, and the Partner sheet is fetched only when its tab is first opened (~53% less JavaScript than the initial version)
 - Entrance animations replay on page switches but are suppressed while typing, so search stays instant
 

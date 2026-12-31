@@ -45,6 +45,10 @@ const els = {
   statClients: $("statClients"),
   statTags: $("statTags"),
   statShowing: $("statShowing"),
+  infiniteSentinel: $("infiniteSentinel"),
+  loadMoreBar: $("loadMoreBar"),
+  loadedRange: $("loadedRange"),
+  loadMoreBtn: $("loadMoreBtn"),
   lastSync: $("lastSync"),
   themeToggle: $("themeToggle"),
   exportBtn: $("exportBtn"),
@@ -268,7 +272,6 @@ async function loadCSVText() {
 
 async function fetchProjects() {
   showLoading();
-  els.refreshIcon.classList.add("animate-spin");
   try {
     if (typeof Papa === "undefined") throw new Error("CSV parser (PapaParse) failed to load from CDN. Check connection/ad-blocker.");
     let csvText = await loadCSVText();
@@ -369,7 +372,21 @@ async function fetchProjects() {
   } catch (err) {
     console.error("Data load failed:", err);
     showError(err);
+  }
+}
+
+// Header refresh reloads only the dataset for the page currently open.
+let isRefreshingPage = false;
+async function refreshCurrentPage() {
+  if (isRefreshingPage) return;
+  isRefreshingPage = true;
+  els.refreshIcon.classList.add("animate-spin");
+  try {
+    // Each fetch function handles its own errors and updates its tab's UI.
+    if (currentRoute() === "partner") await fetchPartners();
+    else await fetchProjects();
   } finally {
+    isRefreshingPage = false;
     els.refreshIcon.classList.remove("animate-spin");
   }
 }
@@ -733,8 +750,35 @@ function cardHtml(r, i) {
 // re-renders (search/filter) swap cards instantly via the .no-anim class.
 let hasAnimatedOnce = false;
 
+// Progressive rendering (infinite scroll): draw PAGE_SIZE cards at a time
+// and append more on scroll. Search/filters still run on all records.
+const PAGE_SIZE = 30;
+let currentFiltered = [];
+let renderedCount = 0;
+
+function updateLoadMoreUI() {
+  const total = currentFiltered.length;
+  const done = renderedCount >= total;
+  els.loadMoreBar.classList.toggle("hidden", total === 0);
+  els.loadMoreBtn.classList.toggle("hidden", done);
+  els.loadedRange.textContent = done
+    ? `Showing all ${total} project${total === 1 ? "" : "s"}`
+    : `Showing ${renderedCount} of ${total} projects`;
+  els.infiniteSentinel.classList.toggle("hidden", done || total === 0);
+}
+
+function appendNextBatch() {
+  if (renderedCount >= currentFiltered.length) return;
+  const next = currentFiltered.slice(renderedCount, renderedCount + PAGE_SIZE);
+  els.grid.insertAdjacentHTML("beforeend", next.map(cardHtml).join(""));
+  renderedCount += next.length;
+  updateLoadMoreUI();
+}
+
 function renderAll() {
   const filtered = getFiltered();
+  currentFiltered = filtered;
+  renderedCount = Math.min(PAGE_SIZE, filtered.length);
 
   // Stats
   const uniqueAgencies = new Set(state.records.map((r) => r.agency).filter(Boolean)).size;
@@ -755,8 +799,9 @@ function renderAll() {
     els.noResults.classList.remove("hidden");
   } else {
     els.noResults.classList.add("hidden");
-    els.grid.innerHTML = filtered.map(cardHtml).join("");
+    els.grid.innerHTML = filtered.slice(0, renderedCount).map(cardHtml).join("");
   }
+  updateLoadMoreUI();
 
   // Let this render animate, then disable animations for future re-renders.
   if (hasAnimatedOnce) els.grid.classList.add("no-anim");
@@ -1410,8 +1455,21 @@ els.clearBtn.addEventListener("click", () => {
   els.search.focus();
 });
 els.clearAllBtn.addEventListener("click", clearSearchAndFilters);
+els.loadMoreBtn.addEventListener("click", appendNextBatch);
+
+// Auto-append next batch when the sentinel nears the viewport (800px ahead,
+// so new cards are usually already rendered before the user reaches them).
+if ("IntersectionObserver" in window) {
+  const infiniteObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries[0].isIntersecting) appendNextBatch();
+    },
+    { rootMargin: "800px 0px" }
+  );
+  infiniteObserver.observe(els.infiniteSentinel);
+}
 els.retryBtn.addEventListener("click", fetchProjects);
-els.refreshBtn.addEventListener("click", fetchProjects);
+els.refreshBtn.addEventListener("click", refreshCurrentPage);
 els.exportBtn.addEventListener("click", exportFiltered);
 // Tag clicks (card tags + filter bar) via delegation
 document.addEventListener("click", (e) => {
