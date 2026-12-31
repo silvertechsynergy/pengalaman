@@ -270,112 +270,178 @@ async function loadCSVText() {
   return loadCSVFrom(SHEET_CSV_URL);
 }
 
-async function fetchProjects() {
-  showLoading();
+/* Raw CSV cache for stale-while-revalidate (instant paint on repeat visits,
+   immediately replaced by fresh Google Sheets data in the background). */
+const CACHE_KEYS = {
+  projects: "sts_csv_cache_projects_v1",
+  partners: "sts_csv_cache_partners_v1",
+};
+
+function readCachedCSV(key) {
   try {
-    if (typeof Papa === "undefined") throw new Error("CSV parser (PapaParse) failed to load from CDN. Check connection/ad-blocker.");
-    let csvText = await loadCSVText();
-
-    // Google sometimes returns an HTML error/login page instead of CSV
-    if (/^\s*<(!doctype|html)/i.test(csvText)) {
-      throw new Error(
-        "Google Sheets returned a web page instead of CSV data. The sheet may have been unpublished — re-publish it via File → Share → Publish to web."
-      );
-    }
-
-    // Skip any blank rows above the real header row
-    const lines = csvText.split(/\r?\n/);
-    const idx = lines.findIndex((l) => l.includes(COL.title));
-    if (idx === -1) {
-      throw new Error(
-        "Could not find the header row (TAJUK KONTRAK) in the published CSV. Check that the sheet columns are intact and it is published as CSV."
-      );
-    }
-    if (idx > 0) csvText = lines.slice(idx).join("\n");
-
-    const parsed = Papa.parse(csvText, {
-      header: true,
-      skipEmptyLines: "greedy",
-      transformHeader: (h) => h.trim(),
-    });
-
-    state.records = parsed.data
-      .filter((row) => clean(row[COL.title]))
-      .map((row, rowIndex) => ({
-        _rowIndex: rowIndex, // position in the sheet; higher = added later
-        id: clean(row[COL.id]),
-        agency: clean(row[COL.agency]),
-        title: clean(row[COL.title]),
-        contractNo: clean(row[COL.contractNo]),
-        tahun: clean(row[COL.tahun]),
-        startDate: formatDate(row[COL.startDate]),
-        endDate: formatDate(row[COL.endDate]),
-        value: formatRM(row[COL.value]),
-        officer: clean(row[COL.officer]),
-        phone: clean(row[COL.phone]),
-        bidang: clean(row[COL.bidang]),
-        tags: splitList(row[COL.tags]),
-        company: clean(row[COL.company]),
-        equipment: splitList(row[COL.equipment]),
-        link: clean(row[COL.link]),
-      }))
-      // Newest projects first: bottom-most rows in the Google Sheet on top.
-      .sort((a, b) => b._rowIndex - a._rowIndex);
-
-    // Precompute the lowercase search haystack per record once —
-    // avoids rebuilding it for every record on every keystroke.
-    state.records.forEach((r) => {
-      r._haystack = [
-        r.id, r.agency, r.title, r.contractNo, r.tahun, r.value, r.officer,
-        r.phone, r.bidang, r.company, r.startDate, r.endDate, r.link,
-        ...r.tags, ...r.equipment,
-      ]
-        .join(" ")
-        .toLowerCase();
-    });
-
-    // Collect unique tags with counts
-    const tagCount = {};
-    state.records.forEach((r) =>
-      r.tags.forEach((t) => {
-        tagCount[t] = (tagCount[t] || 0) + 1;
-      })
-    );
-    state.tags = Object.keys(tagCount)
-      .sort((a, b) => tagCount[b] - tagCount[a])
-      .map((t) => ({ name: t, count: tagCount[t] }));
-
-    // Collect unique years (numeric descending)
-    state.years = [...new Set(state.records.map((r) => r.tahun).filter(Boolean))]
-      .sort((a, b) => b - a);
-
-    // Collect unique owners (non-blank, alphabetical). Blanks are tracked
-    // separately so the "Unassigned" option appears only when such rows exist.
-    const realOwners = [...new Set(state.records.map((r) => r.company).filter(Boolean))].sort();
-    const unassignedCount = state.records.filter((r) => !r.company).length;
-    state.owners = realOwners.map((o) => ({ name: o, isBlank: false }));
-    if (unassignedCount > 0)
-      state.owners.push({ name: "Unassigned", isBlank: true, count: unassignedCount });
-
-    // Zero valid records almost certainly means something is wrong —
-    // a healthy sheet has hundreds. Fail loudly instead of showing an
-    // empty-but-green page that looks like the data vanished.
-    if (state.records.length === 0) {
-      throw new Error(
-        "The sheet loaded but contained no valid project rows. " +
-          "Check that the TAJUK KONTRAK column has data."
-      );
-    }
-
-    showReady();
-    renderAll();
-  } catch (err) {
-    console.error("Data load failed:", err);
-    showError(err);
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj.csv === "string" && obj.csv ? obj.csv : null;
+  } catch (e) {
+    return null;
   }
 }
 
-// Header refresh reloads only the dataset for the page currently open.
+function writeCachedCSV(key, csv) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ t: Date.now(), csv }));
+  } catch (e) {
+    // Storage full or disabled (private mode) — cache is purely an accelerator.
+  }
+}
+
+// Parses and validates projects CSV, then atomically updates state so a
+// failed/invalid response never clobbers data already on screen.
+function parseProjectsCSV(csvText) {
+  if (/^\s*<(!doctype|html)/i.test(csvText)) {
+    throw new Error(
+      "Google Sheets returned a web page instead of CSV data. The sheet may have been unpublished — re-publish it via File → Share → Publish to web."
+    );
+  }
+
+  // Skip any blank rows above the real header row
+  const lines = csvText.split(/\r?\n/);
+  const idx = lines.findIndex((l) => l.includes(COL.title));
+  if (idx === -1) {
+    throw new Error(
+      "Could not find the header row (TAJUK KONTRAK) in the published CSV. Check that the sheet columns are intact and it is published as CSV."
+    );
+  }
+  const body = idx > 0 ? lines.slice(idx).join("\n") : csvText;
+
+  const parsed = Papa.parse(body, {
+    header: true,
+    skipEmptyLines: "greedy",
+    transformHeader: (h) => h.trim(),
+  });
+
+  const records = parsed.data
+    .filter((row) => clean(row[COL.title]))
+    .map((row, rowIndex) => ({
+      _rowIndex: rowIndex, // position in the sheet; higher = added later
+      id: clean(row[COL.id]),
+      agency: clean(row[COL.agency]),
+      title: clean(row[COL.title]),
+      contractNo: clean(row[COL.contractNo]),
+      tahun: clean(row[COL.tahun]),
+      startDate: formatDate(row[COL.startDate]),
+      endDate: formatDate(row[COL.endDate]),
+      value: formatRM(row[COL.value]),
+      officer: clean(row[COL.officer]),
+      phone: clean(row[COL.phone]),
+      bidang: clean(row[COL.bidang]),
+      tags: splitList(row[COL.tags]),
+      company: clean(row[COL.company]),
+      equipment: splitList(row[COL.equipment]),
+      link: clean(row[COL.link]),
+    }))
+    // Newest projects first: bottom-most rows in the Google Sheet on top.
+    .sort((a, b) => b._rowIndex - a._rowIndex);
+
+  // Precompute the lowercase search haystack per record once —
+  // avoids rebuilding it for every record on every keystroke.
+  records.forEach((r) => {
+    r._haystack = [
+      r.id, r.agency, r.title, r.contractNo, r.tahun, r.value, r.officer,
+      r.phone, r.bidang, r.company, r.startDate, r.endDate, r.link,
+      ...r.tags, ...r.equipment,
+    ]
+      .join(" ")
+      .toLowerCase();
+  });
+
+  // Zero valid records almost certainly means something is wrong —
+  // a healthy sheet has hundreds. Fail loudly instead of showing an
+  // empty-but-green page that looks like the data vanished.
+  if (records.length === 0) {
+    throw new Error(
+      "The sheet loaded but contained no valid project rows. " +
+        "Check that the TAJUK KONTRAK column has data."
+    );
+  }
+
+  // Collect unique tags with counts
+  const tagCount = {};
+  records.forEach((r) =>
+    r.tags.forEach((t) => {
+      tagCount[t] = (tagCount[t] || 0) + 1;
+    })
+  );
+  const tags = Object.keys(tagCount)
+    .sort((a, b) => tagCount[b] - tagCount[a])
+    .map((t) => ({ name: t, count: tagCount[t] }));
+
+  // Collect unique years (numeric descending)
+  const years = [...new Set(records.map((r) => r.tahun).filter(Boolean))]
+    .sort((a, b) => b - a);
+
+  // Collect unique owners (non-blank, alphabetical). Blanks are tracked
+  // separately so the "Unassigned" option appears only when such rows exist.
+  const realOwners = [...new Set(records.map((r) => r.company).filter(Boolean))].sort();
+  const unassignedCount = records.filter((r) => !r.company).length;
+  const owners = realOwners.map((o) => ({ name: o, isBlank: false }));
+  if (unassignedCount > 0)
+    owners.push({ name: "Unassigned", isBlank: true, count: unassignedCount });
+
+  state.records = records;
+  state.tags = tags;
+  state.years = years;
+  state.owners = owners;
+}
+
+let projectsFetchSeq = 0;
+async function fetchProjects(forceRefresh = false) {
+  const seq = ++projectsFetchSeq;
+  let showingCached = false;
+
+  if (!forceRefresh) {
+    const cached = readCachedCSV(CACHE_KEYS.projects);
+    if (cached && typeof Papa !== "undefined") {
+      try {
+        parseProjectsCSV(cached);
+        showReady();
+        els.grid.classList.add("no-anim");
+        renderAll(true);
+        setDot("bg-amber-500");
+        els.lastSync.textContent = "Updating from Google Sheets...";
+        showingCached = true;
+      } catch (e) {
+        // Outdated/incompatible cache — ignore and load fresh below.
+      }
+    }
+  }
+
+  if (!showingCached) showLoading();
+
+  try {
+    if (typeof Papa === "undefined") throw new Error("CSV parser (PapaParse) failed to load from CDN. Check connection/ad-blocker.");
+    const csvText = await loadCSVText();
+    if (seq !== projectsFetchSeq) return; // superseded by a newer request
+    parseProjectsCSV(csvText);
+    writeCachedCSV(CACHE_KEYS.projects, csvText);
+    showReady();
+    renderAll(showingCached); // background sync keeps scroll & loaded batches
+  } catch (err) {
+    if (seq !== projectsFetchSeq) return;
+    if (showingCached) {
+      console.warn("Background sync failed; showing cached data:", err);
+      setDot("bg-amber-500");
+      els.statusDot.classList.remove("pulse-dot");
+      els.lastSync.textContent = "Showing cached data (couldn't reach Google Sheets)";
+    } else {
+      console.error("Data load failed:", err);
+      showError(err);
+    }
+  }
+}
+
+// Header refresh forces a fresh network load of the current page's data.
 let isRefreshingPage = false;
 async function refreshCurrentPage() {
   if (isRefreshingPage) return;
@@ -383,8 +449,8 @@ async function refreshCurrentPage() {
   els.refreshIcon.classList.add("animate-spin");
   try {
     // Each fetch function handles its own errors and updates its tab's UI.
-    if (currentRoute() === "partner") await fetchPartners();
-    else await fetchProjects();
+    if (currentRoute() === "partner") await fetchPartners(true);
+    else await fetchProjects(true);
   } finally {
     isRefreshingPage = false;
     els.refreshIcon.classList.remove("animate-spin");
@@ -775,10 +841,13 @@ function appendNextBatch() {
   updateLoadMoreUI();
 }
 
-function renderAll() {
+function renderAll(preserveView = false) {
   const filtered = getFiltered();
   currentFiltered = filtered;
-  renderedCount = Math.min(PAGE_SIZE, filtered.length);
+  const prevScrollY = window.scrollY;
+  renderedCount = preserveView
+    ? Math.min(Math.max(PAGE_SIZE, renderedCount), filtered.length)
+    : Math.min(PAGE_SIZE, filtered.length);
 
   // Stats
   const uniqueAgencies = new Set(state.records.map((r) => r.agency).filter(Boolean)).size;
@@ -804,11 +873,12 @@ function renderAll() {
   updateLoadMoreUI();
 
   // Let this render animate, then disable animations for future re-renders.
-  if (hasAnimatedOnce) els.grid.classList.add("no-anim");
+  if (preserveView || hasAnimatedOnce) els.grid.classList.add("no-anim");
   else {
     hasAnimatedOnce = true;
     setTimeout(() => els.grid.classList.add("no-anim"), 800);
   }
+  if (preserveView) window.scrollTo(0, prevScrollY);
 }
 
 function updateActiveFilter() {
@@ -845,6 +915,7 @@ function showLoading() {
 
 function showReady() {
   els.loading.classList.add("hidden");
+  els.error.classList.add("hidden");
   els.grid.classList.remove("hidden");
   setDot("bg-emerald-500");
   els.lastSync.textContent =
@@ -892,14 +963,6 @@ function loadXLSX() {
   return xlsxPromise;
 }
 
-// Warm the library in the background once the page is idle, so the first
-// Export click is instant for users who end up needing it.
-if ("requestIdleCallback" in window) {
-  requestIdleCallback(() => loadXLSX().catch(() => {}), { timeout: 8000 });
-} else {
-  setTimeout(() => loadXLSX().catch(() => {}), 4000);
-}
-
 async function exportFiltered() {
   const filtered = getFiltered();
   if (filtered.length === 0) {
@@ -935,10 +998,25 @@ async function exportFiltered() {
   const namePart = nameParts.length ? "_" + nameParts.join("_") : "";
 
   // Prefer real Excel when SheetJS is available; fall back to CSV.
+  // SheetJS (~900KB) is only downloaded on the first Export click.
+  const needXlsxLoad = typeof XLSX === "undefined";
+  if (needXlsxLoad) {
+    els.exportBtn.disabled = true;
+    els.exportBtn.style.opacity = ".6";
+    els.exportBtn.style.cursor = "wait";
+    els.exportBtn.title = "Loading Excel exporter...";
+  }
   try {
     await loadXLSX();
   } catch (err) {
     console.warn("XLSX load failed, falling back to CSV:", err.message);
+  } finally {
+    if (needXlsxLoad) {
+      els.exportBtn.disabled = false;
+      els.exportBtn.style.opacity = "";
+      els.exportBtn.style.cursor = "";
+      els.exportBtn.title = "Export filtered results to Excel";
+    }
   }
 
   if (typeof XLSX !== "undefined") {
@@ -977,64 +1055,95 @@ function splitPartnerList(v) {
     .filter(Boolean);
 }
 
-async function fetchPartners() {
-  showPartnerLoading();
+function parsePartnersCSV(csvText) {
+  if (/^\s*<(!doctype|html)/i.test(csvText)) {
+    throw new Error("Google Sheets returned a web page instead of CSV data for the partner sheet.");
+  }
+  const lines = csvText.split(/\r?\n/);
+  const idx = lines.findIndex((l) => l.includes(PCOL.name));
+  if (idx === -1) throw new Error("Could not find the header row (company_name) in the partner CSV.");
+  const body = idx > 0 ? lines.slice(idx).join("\n") : csvText;
+
+  const parsed = Papa.parse(body, {
+    header: true,
+    skipEmptyLines: "greedy",
+    transformHeader: (h) => h.trim(),
+  });
+
+  const records = parsed.data
+    .filter((row) => clean(row[PCOL.name]))
+    .map((row) => ({
+      id: clean(row[PCOL.id]),
+      name: clean(row[PCOL.name]),
+      website: clean(row[PCOL.website]),
+      email: clean(row[PCOL.email]),
+      phone: clean(row[PCOL.phone]),
+      sales: splitPartnerList(row[PCOL.sales]),
+      salesEmail: splitPartnerList(row[PCOL.salesEmail]),
+      salesPhone: splitPartnerList(row[PCOL.salesPhone]),
+      address: clean(row[PCOL.address]),
+      brands: splitPartnerList(row[PCOL.brands]),
+      tags: splitPartnerList(row[PCOL.tags]),
+      credit: clean(row[PCOL.credit]),
+    }));
+
+  if (records.length === 0) {
+    throw new Error("The partner sheet loaded but contained no valid rows (company_name column is empty).");
+  }
+
+  // Unique tags with counts
+  const tagCount = {};
+  records.forEach((r) =>
+    r.tags.forEach((t) => {
+      tagCount[t] = (tagCount[t] || 0) + 1;
+    })
+  );
+  const tags = Object.keys(tagCount)
+    .sort((a, b) => tagCount[b] - tagCount[a])
+    .map((t) => ({ name: t, count: tagCount[t] }));
+
+  partnerState.records = records;
+  partnerState.tags = tags;
+  partnerState.loaded = true;
+}
+
+let partnersFetchSeq = 0;
+async function fetchPartners(forceRefresh = false) {
+  const seq = ++partnersFetchSeq;
+  let showingCached = false;
+
+  if (!forceRefresh) {
+    const cached = readCachedCSV(CACHE_KEYS.partners);
+    if (cached && typeof Papa !== "undefined") {
+      try {
+        parsePartnersCSV(cached);
+        showPartnerReady();
+        renderPartners();
+        showingCached = true;
+      } catch (e) {
+        // Outdated/incompatible cache — ignore and load fresh below.
+      }
+    }
+  }
+
+  if (!showingCached) showPartnerLoading();
+
   try {
     if (typeof Papa === "undefined") throw new Error("CSV parser (PapaParse) failed to load from CDN.");
-    let csvText = await loadCSVFrom(PARTNER_CSV_URL);
-
-    if (/^\s*<(!doctype|html)/i.test(csvText)) {
-      throw new Error("Google Sheets returned a web page instead of CSV data for the partner sheet.");
-    }
-    const lines = csvText.split(/\r?\n/);
-    const idx = lines.findIndex((l) => l.includes(PCOL.name));
-    if (idx === -1) throw new Error("Could not find the header row (company_name) in the partner CSV.");
-    if (idx > 0) csvText = lines.slice(idx).join("\n");
-
-    const parsed = Papa.parse(csvText, {
-      header: true,
-      skipEmptyLines: "greedy",
-      transformHeader: (h) => h.trim(),
-    });
-
-    partnerState.records = parsed.data
-      .filter((row) => clean(row[PCOL.name]))
-      .map((row) => ({
-        id: clean(row[PCOL.id]),
-        name: clean(row[PCOL.name]),
-        website: clean(row[PCOL.website]),
-        email: clean(row[PCOL.email]),
-        phone: clean(row[PCOL.phone]),
-        sales: splitPartnerList(row[PCOL.sales]),
-        salesEmail: splitPartnerList(row[PCOL.salesEmail]),
-        salesPhone: splitPartnerList(row[PCOL.salesPhone]),
-        address: clean(row[PCOL.address]),
-        brands: splitPartnerList(row[PCOL.brands]),
-        tags: splitPartnerList(row[PCOL.tags]),
-        credit: clean(row[PCOL.credit]),
-      }));
-
-    if (partnerState.records.length === 0) {
-      throw new Error("The partner sheet loaded but contained no valid rows (company_name column is empty).");
-    }
-
-    // Unique tags with counts
-    const tagCount = {};
-    partnerState.records.forEach((r) =>
-      r.tags.forEach((t) => {
-        tagCount[t] = (tagCount[t] || 0) + 1;
-      })
-    );
-    partnerState.tags = Object.keys(tagCount)
-      .sort((a, b) => tagCount[b] - tagCount[a])
-      .map((t) => ({ name: t, count: tagCount[t] }));
-
-    partnerState.loaded = true;
+    const csvText = await loadCSVFrom(PARTNER_CSV_URL);
+    if (seq !== partnersFetchSeq) return; // superseded by a newer request
+    parsePartnersCSV(csvText);
+    writeCachedCSV(CACHE_KEYS.partners, csvText);
     showPartnerReady();
     renderPartners();
   } catch (err) {
-    console.error("Partner load failed:", err);
-    showPartnerError(err);
+    if (seq !== partnersFetchSeq) return;
+    if (showingCached) {
+      console.warn("Partner background sync failed; showing cached data:", err);
+    } else {
+      console.error("Partner load failed:", err);
+      showPartnerError(err);
+    }
   }
 }
 
@@ -1216,6 +1325,7 @@ function showPartnerLoading() {
 
 function showPartnerReady() {
   els.partnerLoading.classList.add("hidden");
+  els.partnerError.classList.add("hidden");
   els.partnerGrid.classList.remove("hidden");
 }
 
@@ -1283,7 +1393,7 @@ els.partnerClearBtn.addEventListener("click", () => {
   els.partnerSearch.focus();
 });
 els.partnerClearAllBtn.addEventListener("click", clearPartnerSearchAndFilters);
-els.partnerRetryBtn.addEventListener("click", fetchPartners);
+els.partnerRetryBtn.addEventListener("click", () => fetchPartners(true));
 
 function togglePartnerTag(tag) {
   const i = partnerState.activeTags.indexOf(tag);
@@ -1468,7 +1578,7 @@ if ("IntersectionObserver" in window) {
   );
   infiniteObserver.observe(els.infiniteSentinel);
 }
-els.retryBtn.addEventListener("click", fetchProjects);
+els.retryBtn.addEventListener("click", () => fetchProjects(true));
 els.refreshBtn.addEventListener("click", refreshCurrentPage);
 els.exportBtn.addEventListener("click", exportFiltered);
 // Tag clicks (card tags + filter bar) via delegation

@@ -21,7 +21,7 @@ A zero-backend, always-current view of the company's own Google Sheet records, b
 ## Operating Context
 
 - Two hash-routed pages: Pengalaman (`#/pengalaman`, default) for contract experience and Partner (`#/partner`) for distributors; Partner data loads lazily on first visit.
-- Data lives in Google Sheets maintained by staff and published as CSV; the app fetches fresh data with a cache-buster on every load and falls back to a CORS proxy if needed.
+- Data lives in Google Sheets maintained by staff and published as CSV; on repeat visits the last good CSV is shown immediately from browser storage while fresh data loads in the background (stale-while-revalidate), and the app falls back to a CORS proxy if needed. The status dot and footer indicate "Updating..." vs "Last synced", and header refresh forces a network reload of the current tab's dataset.
 - Typical workflow: search by agency/title/kod bidang/officer/tag (supports multi-word AND, `or`, and `"exact phrase"`), combine multi-select tags with year and owner filters, then export the filtered set to `.xlsx` (`.csv` fallback).
 - Ownership (`SYARIKAT`) tracks which group company holds a contract (e.g. `STS`, `SGS`, `TK`); blank owner cells surface as the **Unassigned** pseudo-filter so unassigned rows can be isolated during data entry (and still export as blank).
 
@@ -46,7 +46,7 @@ A zero-backend, always-current view of the company's own Google Sheet records, b
 
 ## Product Principles
 
-1. **The sheet is the source of truth.** Never cache stale contract data over fresh sheet edits; fail loudly with a clear recovery action when the sheet cannot be loaded.
+1. **The sheet is the source of truth.** Cached data is only an instant-paint bridge and must always be revalidated against Google Sheets in the background, with clear sync status and preserved user scroll/filters. When no data can be shown at all, fail loudly with a clear recovery action.
 2. **Speed to lookup and export.** Search, tag, year, and owner filters stay instant and composable; exporting always matches what is on screen.
 3. **Data honesty.** Show counts and blank/unassigned ownership faithfully; never hide unassigned records behind silent assumptions.
 4. **Internal-first, unlisted posture.** Keep crawler blocking intact and avoid adding public-facing promotional claims to an internal reference tool.

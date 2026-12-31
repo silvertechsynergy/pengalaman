@@ -5,7 +5,7 @@ A lightweight static website that turns published Google Sheets into a live, sea
 ## Features
 
 ### Both pages
-- **Live Google Sheets sync** — data is pulled from the published CSVs every time the page loads (with a cache-buster so updates appear on refresh); clicking the header **refresh button** reloads only the dataset for the page you're currently on (Partner still loads lazily on first visit)
+- **Live Google Sheets sync (stale-while-revalidate)** — on repeat visits the last good CSV is rendered immediately from browser storage while fresh data downloads in the background and updates in place (preserving scroll position, filters, and loaded batches); status dot turns amber ("Updating from Google Sheets...") until synced, then green. If background sync fails, cached data stays on screen with a notice. Clicking the header **refresh button** forces a fresh network load of only the current page's dataset (Partner still loads lazily on first visit)
 - **Dark / light mode** — smooth fade toggle, remembers your preference, defaults to OS preference
 - **Responsive** — works on mobile and desktop
 - **Crawler-blocking** — `robots.txt` + `noindex, nofollow` meta tag keep search engines away
@@ -32,7 +32,7 @@ A lightweight static website that turns published Google Sheets into a live, sea
 
 ### Performance
 - **Progressive project loading (infinite scroll)** — Pengalaman renders 30 cards initially and appends more in batches of 30 as you scroll (pre-loaded ~800px before reaching the bottom, with a manual "Load more projects" fallback). Search, filters, stats, and Excel export still run over all matching projects. Cuts initial card DOM from ~16k elements to ~1.5k and reduces per-render layout time by ~9×
-- **Lightweight** — all icons are inline SVG, the Excel library loads only after the page is idle, Tailwind ships as a small precompiled CSS file, and the Partner sheet is fetched only when its tab is first opened (~53% less JavaScript than the initial version)
+- **Lightweight** — all icons are inline SVG, the Excel library (SheetJS, ~900 KB) downloads only on first Export click (never in the background), `docs.google.com` is preconnected to cut connection handshake time, offscreen cards skip layout via `content-visibility: auto`, Tailwind ships as a small precompiled CSS file, and the Partner sheet is fetched only when its tab is first opened
 - Entrance animations replay on page switches but are suppressed while typing, so search stays instant
 
 ## Project structure
@@ -136,7 +136,7 @@ It's a pure static site — deploy the folder as-is. Include **all files** (espe
 
 - **Tailwind CSS** — precompiled static CSS (`tailwind.css`, generated with the Tailwind v4 standalone CLI); no runtime compiler
 - [PapaParse 5.4.1](https://www.papaparse.com/) (CDN) — CSV parsing
-- [SheetJS 0.20.2](https://sheetjs.com/) (CDN, lazy-loaded after idle) — `.xlsx` export; loads only after the page has rendered, with CSV fallback
+- [SheetJS 0.20.2](https://sheetjs.com/) (CDN, lazy-loaded on first Export click) — `.xlsx` export; with CSV fallback
 - [Inter](https://fonts.google.com/specimen/Inter) (Google Fonts) — typography
 - Vanilla JS, inline SVG icons (Lucide paths) — no framework, no icon library at runtime
 
